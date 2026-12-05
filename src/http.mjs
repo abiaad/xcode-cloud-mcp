@@ -1,6 +1,7 @@
 // Hosted mode: MCP over Streamable HTTP (POST /mcp, JSON responses) behind OAuth 2.1.
 // The server is its own authorization server and delegates the login to GitHub: only ALLOWED_GITHUB_LOGIN gets a token.
-// Stateless: clients, codes and tokens are AES-256-GCM sealed blobs keyed from AUTH_SECRET (rotate it to revoke everything).
+// Stateless: clients, codes and tokens are AES-256-GCM sealed blobs keyed from AUTH_SECRET, or a key derived from the
+// GitHub client secret and the Apple key when AUTH_SECRET is not set. Rotating any of them revokes everything.
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
 
 const ACCESS_TTL = 60 * 60;
@@ -17,7 +18,7 @@ const ALLOWED_REDIRECT = [
 const b64u = (b) => Buffer.from(b).toString('base64url');
 
 export function sealer(secret) {
-  if (!secret || secret.length < 32) throw new Error('AUTH_SECRET must be at least 32 characters.');
+  if (!secret || secret.length < 32) throw new Error('AUTH_SECRET must be at least 32 characters (or set GITHUB_CLIENT_SECRET and ASC_PRIVATE_KEY to derive it).');
   const key = (purpose) => Buffer.from(hkdfSync('sha256', secret, 'xcode-cloud-mcp', purpose, 32));
   return {
     seal(purpose, payload) {
@@ -54,8 +55,18 @@ const page = (text, status) => new Response(text, { status, headers: { 'Content-
  * @param {Record<string,string>} o.env  AUTH_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, ALLOWED_GITHUB_LOGIN, PUBLIC_URL
  * @param {typeof fetch} [o.fetch]  used for GitHub calls only
  */
+/**
+ * Key material for sealing tokens. AUTH_SECRET if set; otherwise derived from two secrets that must exist anyway
+ * (GitHub client secret + Apple private key), so the setup has one variable less. Changing either one revokes all tokens.
+ */
+export function authSecret(env) {
+  if (env.AUTH_SECRET) return env.AUTH_SECRET;
+  if (!env.GITHUB_CLIENT_SECRET || !env.ASC_PRIVATE_KEY) return undefined;
+  return createHash('sha256').update(`xcode-cloud-mcp\0${env.GITHUB_CLIENT_SECRET}\0${env.ASC_PRIVATE_KEY}`).digest('base64url');
+}
+
 export function createApp({ handle, env, fetch: fetchImpl = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) }) {
-  const box = sealer(env.AUTH_SECRET);
+  const box = sealer(authSecret(env));
   const allowed = env.ALLOWED_GITHUB_LOGIN?.trim().toLowerCase();
   if (!allowed) throw new Error('ALLOWED_GITHUB_LOGIN is required.');
   if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) throw new Error('GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are required.');

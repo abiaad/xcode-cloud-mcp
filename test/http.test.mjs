@@ -157,6 +157,19 @@ test('only Claude and loopback redirect URIs can register', async () => {
   assert.equal(auth.status, 400);
 });
 
+test('AUTH_SECRET can be derived from the GitHub secret and the Apple key', async () => {
+  const { AUTH_SECRET, ...rest } = env;
+  const derivedEnv = { ...rest, ASC_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----' };
+  const fetch = async (url) => (String(url).includes('access_token') ? Response.json({ access_token: 't' }) : Response.json({ login: 'abiaad' }));
+  const app = createApp({ handle: createHandler({ tools, ctx: { client: {} } }), env: derivedEnv, fetch });
+  const { status, body } = await login(app);
+  assert.equal(status, 200);
+  assert.equal((await mcp(app, body.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 200);
+  // Rotating the GitHub client secret revokes the tokens.
+  const rotated = createApp({ handle: createHandler({ tools, ctx: { client: {} } }), env: { ...derivedEnv, GITHUB_CLIENT_SECRET: 'new' }, fetch });
+  assert.equal((await mcp(rotated, body.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+});
+
 test('configuration errors are explicit', () => {
   assert.throws(() => createApp({ handle: () => {}, env: { ...env, AUTH_SECRET: 'short' } }), /AUTH_SECRET/);
   assert.throws(() => createApp({ handle: () => {}, env: { ...env, ALLOWED_GITHUB_LOGIN: '' } }), /ALLOWED_GITHUB_LOGIN/);

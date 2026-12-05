@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { readZip } from './zip.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const RUN_INCLUDE = {
@@ -13,6 +14,8 @@ const RUN_INCLUDE = {
   'fields[scmGitReferences]': ['name', 'kind'],
   'fields[scmPullRequests]': ['number', 'title', 'sourceBranchName', 'destinationBranchName'],
 };
+const DEFAULT_LOG_PATTERN = String.raw`(\berror\b|\bfatal\b|failed|\*\* .*FAILED \*\*|Testing failed|exited with)`;
+const TEXT_LOG = /\.(log|txt|json)$/i;
 const FAILED_TEST = new Set(['FAILURE', 'MIXED']);
 const ISSUE_COUNT_KEY = { ERROR: 'errors', TEST_FAILURE: 'testFailures', WARNING: 'warnings', ANALYZER_WARNING: 'analyzerWarnings' };
 
@@ -98,6 +101,16 @@ async function getActions(client, buildId) {
 async function getRun(client, buildId) {
   const res = await client.get(`/v1/ciBuildRuns/${buildId}`, RUN_INCLUDE);
   return summarizeRun(res.data, res.included);
+}
+
+/** Downloads an artifact from its pre-signed URL (no credentials sent) into memory, with a size cap. */
+async function fetchArtifact(attrs, { fetchFile, maxDownloadMB }) {
+  const url = new URL(attrs.downloadUrl ?? 'about:blank');
+  if (url.protocol !== 'https:') throw new Error('Artifact has no https download URL.');
+  if (attrs.fileSize > maxDownloadMB * 1e6) throw new Error(`Artifact is ${Math.round(attrs.fileSize / 1e6)} MB, above the ${maxDownloadMB} MB limit.`);
+  const res = await fetchFile(url, { redirect: 'follow' });
+  if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
 }
 
 // ---------- tools ----------
@@ -235,7 +248,49 @@ export const tools = [
     },
   },
   {
+    name: 'read_build_logs',
+    description: 'Read the logs of a build run without downloading anything: fetches the LOG_BUNDLE zips, then returns the lines matching a pattern (errors by default), or the tail of one log file.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        build_id: buildArg,
+        action: id('Only actions whose name contains this text, e.g. "Test".'),
+        pattern: id('Case-insensitive regex for the lines to return. Default: error lines.'),
+        file: id('Return the end of the first log file whose path contains this text instead of matching lines.'),
+        max_lines: { type: 'integer', minimum: 10, maximum: 1000, default: 200 },
+      },
+      required: ['build_id'],
+    },
+    async handler({ build_id, action, pattern, file, max_lines = 200 }, { client, fetchFile, maxDownloadMB }) {
+      const re = new RegExp(pattern || DEFAULT_LOG_PATTERN, 'i');
+      const actions = (await getActions(client, build_id)).filter((a) => !action || a.attributes?.name?.toLowerCase().includes(action.toLowerCase()));
+      const out = { files: [], lines: [] };
+      for (const act of actions) {
+        const { data } = await client.getAll(`/v1/ciBuildActions/${act.id}/artifacts`, { 'fields[ciArtifacts]': ['fileType', 'fileName', 'fileSize', 'downloadUrl'] });
+        for (const art of data.filter((a) => a.attributes?.fileType === 'LOG_BUNDLE')) {
+          const buf = await fetchArtifact(art.attributes, { fetchFile, maxDownloadMB });
+          for (const entry of readZip(buf)) {
+            if (entry.isDirectory || !TEXT_LOG.test(entry.name) || entry.size > 50e6) continue;
+            const where = `${act.attributes?.name}/${entry.name}`;
+            out.files.push({ file: where, sizeKB: Math.round(entry.size / 1024) });
+            if (file && !out.tail && where.toLowerCase().includes(file.toLowerCase())) {
+              out.tail = { file: where, lines: entry.read().toString('utf8').split('\n').slice(-max_lines) };
+            } else if (!file && out.lines.length < max_lines) {
+              entry.read().toString('utf8').split('\n').forEach((line, i) => {
+                if (out.lines.length < max_lines && re.test(line)) out.lines.push(`${where}:${i + 1}: ${line.trim().slice(0, 500)}`);
+              });
+            }
+          }
+        }
+      }
+      if (!out.files.length) return { note: 'No log bundle found for this build (it may still be running, or have been cleaned up).' };
+      if (file) delete out.lines;
+      return out;
+    },
+  },
+  {
     name: 'download_artifact',
+    local: true,
     description: 'Download a build artifact (e.g. the LOG_BUNDLE zip) to a local folder and return its path. Unzip it with the shell to read the logs.',
     inputSchema: {
       type: 'object',
@@ -262,7 +317,7 @@ export const tools = [
   },
   {
     name: 'wait_for_build',
-    description: 'Poll a build run until it completes or the timeout is reached, then return its summary.',
+    description: 'Poll a build run until it completes or the timeout is reached (at most 30 minutes locally, 4 minutes as a hosted connector), then return its summary. Call again if it is still running.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -272,8 +327,8 @@ export const tools = [
       },
       required: ['build_id'],
     },
-    async handler({ build_id, timeout_minutes = 15, poll_seconds = 30 }, { client, sleep, now }) {
-      const deadline = now() + Math.min(timeout_minutes, 30) * 60_000;
+    async handler({ build_id, timeout_minutes = 15, poll_seconds = 30 }, { client, sleep, now, maxWaitMinutes }) {
+      const deadline = now() + Math.min(timeout_minutes, maxWaitMinutes ?? 30) * 60_000;
       for (;;) {
         const run = await getRun(client, build_id);
         const done = !['PENDING', 'RUNNING'].includes(run.status);

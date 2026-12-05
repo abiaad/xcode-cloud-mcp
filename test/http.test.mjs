@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import { test } from 'node:test';
+import { createApp, sealer } from '../src/http.mjs';
+import { createHandler } from '../src/mcp.mjs';
+import { tools } from '../src/tools.mjs';
+
+const BASE = 'https://xcc.example.vercel.app';
+const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
+const env = {
+  AUTH_SECRET: 'x'.repeat(48),
+  GITHUB_CLIENT_ID: 'gh-client',
+  GITHUB_CLIENT_SECRET: 'gh-secret',
+  ALLOWED_GITHUB_LOGIN: 'abiaad',
+  PUBLIC_URL: BASE,
+};
+
+function makeApp({ githubLogin = 'abiaad', clock = { t: 1_000_000 } } = {}) {
+  const ghCalls = [];
+  const fetch = async (url, init) => {
+    ghCalls.push({ url: String(url), init });
+    if (String(url) === 'https://github.com/login/oauth/access_token') return Response.json({ access_token: 'gho_test' });
+    if (String(url) === 'https://api.github.com/user') return Response.json({ login: githubLogin });
+    throw new Error(`unexpected ${url}`);
+  };
+  const handle = createHandler({ tools, ctx: { client: {}, remote: true } });
+  const app = createApp({ handle, env, fetch, now: () => clock.t });
+  return { app, ghCalls, clock };
+}
+
+const req = (path, init) => new Request(BASE + path, init);
+const form = (o) => ({ method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(o).toString() });
+
+/** Runs the whole OAuth dance like Claude does. Returns the token response (or the final redirect on refusal). */
+async function login(app, { redirectUri = CALLBACK } = {}) {
+  const reg = await app(req('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [redirectUri], client_name: 'Claude' }) }));
+  assert.equal(reg.status, 201);
+  const { client_id } = await reg.json();
+
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const auth = await app(req(`/authorize?${new URLSearchParams({ response_type: 'code', client_id, redirect_uri: redirectUri, code_challenge: challenge, code_challenge_method: 'S256', state: 'claude-state' })}`));
+  assert.equal(auth.status, 302);
+  const gh = new URL(auth.headers.get('location'));
+  assert.equal(gh.origin + gh.pathname, 'https://github.com/login/oauth/authorize');
+  assert.equal(gh.searchParams.get('redirect_uri'), `${BASE}/github/callback`);
+
+  const cb = await app(req(`/github/callback?${new URLSearchParams({ code: 'gh-code', state: gh.searchParams.get('state') })}`));
+  assert.equal(cb.status, 302);
+  const back = new URL(cb.headers.get('location'));
+  assert.equal(back.origin + back.pathname, redirectUri);
+  assert.equal(back.searchParams.get('state'), 'claude-state');
+  if (back.searchParams.get('error')) return { refused: back };
+
+  const tok = await app(req('/token', form({ grant_type: 'authorization_code', code: back.searchParams.get('code'), redirect_uri: redirectUri, client_id, code_verifier: verifier })));
+  return { status: tok.status, body: await tok.json(), client_id, code: back.searchParams.get('code'), verifier };
+}
+
+const mcp = (app, token, body) => app(req('/mcp', { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
+
+test('discovery documents point to this server', async () => {
+  const { app } = makeApp();
+  const pr = await (await app(req('/.well-known/oauth-protected-resource/mcp'))).json();
+  assert.deepEqual(pr.authorization_servers, [BASE]);
+  assert.equal(pr.resource, `${BASE}/mcp`);
+  const as = await (await app(req('/.well-known/oauth-authorization-server'))).json();
+  assert.equal(as.token_endpoint, `${BASE}/token`);
+  assert.deepEqual(as.code_challenge_methods_supported, ['S256']);
+});
+
+test('MCP without a token answers 401 with the resource metadata', async () => {
+  const { app } = makeApp();
+  const res = await app(req('/mcp', { method: 'POST', body: '{}' }));
+  assert.equal(res.status, 401);
+  assert.match(res.headers.get('www-authenticate'), /resource_metadata="https:\/\/xcc\.example\.vercel\.app\/\.well-known\/oauth-protected-resource"/);
+  const forged = await mcp(app, 'not-a-token', { jsonrpc: '2.0', id: 1, method: 'ping' });
+  assert.equal(forged.status, 401);
+});
+
+test('full OAuth flow for the allowed GitHub account, then MCP calls work', async () => {
+  const { app, ghCalls } = makeApp();
+  const { status, body } = await login(app);
+  assert.equal(status, 200);
+  assert.equal(body.token_type, 'Bearer');
+  assert.equal(body.expires_in, 3600);
+  assert.equal(ghCalls[0].init.method, 'POST');
+  assert.match(ghCalls[0].init.body, /"client_secret":"gh-secret"/);
+
+  const init = await mcp(app, body.access_token, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  assert.equal(init.status, 200);
+  assert.equal((await init.json()).result.serverInfo.name, 'xcode-cloud-mcp');
+  const notif = await mcp(app, body.access_token, { jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(notif.status, 202);
+  const get = await app(req('/mcp', { headers: { Authorization: `Bearer ${body.access_token}` } }));
+  assert.equal(get.status, 405);
+});
+
+test('another GitHub account is refused', async () => {
+  const { app } = makeApp({ githubLogin: 'someone-else' });
+  const { refused } = await login(app);
+  assert.equal(refused.searchParams.get('error'), 'access_denied');
+});
+
+test('PKCE, redirect_uri and code expiry are enforced', async () => {
+  const clock = { t: 1_000_000 };
+  const { app } = makeApp({ clock });
+  const first = await login(app);
+  const { client_id } = first;
+
+  // Replay with a wrong verifier must fail. Build a fresh code through the flow and tamper with it.
+  const box = sealer(env.AUTH_SECRET);
+  const code = box.seal('code', { sub: 'abiaad', cid: client_id, ru: CALLBACK, cc: 'expected-challenge', exp: clock.t + 300 });
+  const bad = await app(req('/token', form({ grant_type: 'authorization_code', code, redirect_uri: CALLBACK, code_verifier: 'wrong' })));
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error_description, /PKCE/);
+
+  const wrongRedirect = await app(req('/token', form({ grant_type: 'authorization_code', code, redirect_uri: 'https://evil.example/cb', code_verifier: 'x' })));
+  assert.match((await wrongRedirect.json()).error_description, /redirect_uri/);
+
+  clock.t += 301;
+  const expired = await app(req('/token', form({ grant_type: 'authorization_code', code, redirect_uri: CALLBACK, code_verifier: 'x' })));
+  assert.match((await expired.json()).error_description, /expired/);
+});
+
+test('tokens cannot be used for another purpose, and expire', async () => {
+  const clock = { t: 1_000_000 };
+  const { app } = makeApp({ clock });
+  const { body } = await login(app);
+  // A refresh token is not an access token.
+  assert.equal((await mcp(app, body.refresh_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+  clock.t += 3601;
+  assert.equal((await mcp(app, body.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+  const refreshed = await app(req('/token', form({ grant_type: 'refresh_token', refresh_token: body.refresh_token })));
+  const fresh = await refreshed.json();
+  assert.equal(refreshed.status, 200);
+  assert.equal((await mcp(app, fresh.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 200);
+});
+
+test('changing ALLOWED_GITHUB_LOGIN revokes existing tokens', async () => {
+  const { app } = makeApp();
+  const { body } = await login(app);
+  const other = createApp({ handle: createHandler({ tools, ctx: { client: {} } }), env: { ...env, ALLOWED_GITHUB_LOGIN: 'new-owner' } });
+  assert.equal((await mcp(other, body.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
+  const r = await other(req('/token', form({ grant_type: 'refresh_token', refresh_token: body.refresh_token })));
+  assert.equal(r.status, 400);
+});
+
+test('only Claude and loopback redirect URIs can register', async () => {
+  const { app } = makeApp();
+  const evil = await app(req('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['https://evil.example/cb'] }) }));
+  assert.equal(evil.status, 400);
+  const local = await app(req('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: ['http://localhost:51234/callback'] }) }));
+  assert.equal(local.status, 201);
+  // A client_id sealed for other redirect URIs cannot be used with a different one.
+  const { client_id } = await local.json();
+  const auth = await app(req(`/authorize?${new URLSearchParams({ response_type: 'code', client_id, redirect_uri: CALLBACK, code_challenge: 'c', code_challenge_method: 'S256' })}`));
+  assert.equal(auth.status, 400);
+});
+
+test('configuration errors are explicit', () => {
+  assert.throws(() => createApp({ handle: () => {}, env: { ...env, AUTH_SECRET: 'short' } }), /AUTH_SECRET/);
+  assert.throws(() => createApp({ handle: () => {}, env: { ...env, ALLOWED_GITHUB_LOGIN: '' } }), /ALLOWED_GITHUB_LOGIN/);
+});

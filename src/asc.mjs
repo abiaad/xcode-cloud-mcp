@@ -14,7 +14,8 @@ const expandHome = (p) => (p.startsWith('~/') ? homedir() + p.slice(1) : p);
 export function loadConfig(env = process.env) {
   const keyId = env.ASC_KEY_ID?.trim();
   const issuerId = env.ASC_ISSUER_ID?.trim();
-  let pem = env.ASC_PRIVATE_KEY;
+  // Hosting dashboards sometimes store multi-line values with literal "\n".
+  let pem = env.ASC_PRIVATE_KEY?.replace(/\\n/g, '\n');
   if (!pem && env.ASC_PRIVATE_KEY_PATH) pem = readFileSync(expandHome(env.ASC_PRIVATE_KEY_PATH.trim()), 'utf8');
   const missing = [];
   if (!keyId) missing.push('ASC_KEY_ID');

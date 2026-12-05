@@ -8,10 +8,10 @@ const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 const INSTRUCTIONS = `Xcode Cloud (App Store Connect API).
 Typical loop when a build fails: list_builds → get_build → get_build_issues (and get_test_results for test failures) → fix the code → push or start_build / rerun_build → wait_for_build.
-For full logs: list_artifacts → download_artifact on the LOG_BUNDLE → unzip it with the shell.`;
+For logs: read_build_logs (error lines by default, or the end of one file).`;
 
 export function createHandler({ tools, ctx }) {
-  const visible = tools.filter((t) => !t.write || ctx.allowWrite);
+  const visible = tools.filter((t) => (!t.write || ctx.allowWrite) && !(t.local && ctx.remote));
   const byName = new Map(visible.map((t) => [t.name, t]));
 
   async function callTool({ name, arguments: args = {} }) {

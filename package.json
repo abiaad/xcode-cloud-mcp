@@ -1,0 +1,14 @@
+{
+  "name": "xcode-cloud-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal, dependency-free MCP server for Xcode Cloud (App Store Connect API).",
+  "type": "module",
+  "bin": { "xcode-cloud-mcp": "bin/xcode-cloud-mcp.mjs" },
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test",
+    "check": "node bin/check.mjs"
+  },
+  "license": "UNLICENSED"
+}

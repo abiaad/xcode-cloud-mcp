@@ -1,0 +1,4 @@
+*.p8
+.env*
+node_modules/
+.DS_Store

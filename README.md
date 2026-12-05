@@ -83,7 +83,7 @@ The server runs as one Vercel function. It is its own OAuth server and delegates
    | `PUBLIC_URL` | the Vercel URL (no trailing slash) |
    | `XCC_ALLOW_WRITE` | `1` to allow starting builds |
 
-4. **Add the connector** in Claude: Settings → Connectors → Add custom connector → URL `<Vercel URL>/mcp`. Claude registers itself, sends you to GitHub, and the tools appear.
+4. **Add the connector** in Claude: Settings → Connectors → Add custom connector → URL `<Vercel URL>/mcp`. Claude registers itself, the server asks you to confirm (*Continue with GitHub*), GitHub signs you in, and the tools appear.
 
 Hosted limits: `download_artifact` is not offered (use `read_build_logs`), and `wait_for_build` waits at most 4 minutes per call (Vercel stops the function at 300 s).
 

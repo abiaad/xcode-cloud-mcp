@@ -27,13 +27,20 @@ function getApp() {
 }
 
 async function serve(request) {
+  let handler;
+  try {
+    handler = getApp();
+  } catch (err) {
+    // Configuration errors only name missing or invalid variables, never their values.
+    return new Response(`Server misconfigured: ${err.message}`, { status: 500 });
+  }
   try {
     const url = new URL(request.url);
     const path = url.searchParams.get('path') ?? url.pathname;
-    return await getApp()(request, path.startsWith('/') ? path : `/${path}`);
+    return await handler(request, path.startsWith('/') ? path : `/${path}`);
   } catch (err) {
     console.error(err);
-    return new Response(`Server misconfigured: ${err.message}`, { status: 500 });
+    return new Response('Internal error', { status: 500 });
   }
 }
 

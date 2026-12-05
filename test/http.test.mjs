@@ -31,6 +31,16 @@ function makeApp({ githubUser = { login: 'abiaad', id: 4242 }, clock = { t: 1_00
 const req = (path, init) => new Request(BASE + path, init);
 const form = (o) => ({ method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(o).toString() });
 
+const CHALLENGE = createHash('sha256').update('v').digest('base64url');
+
+/** GET /authorize: returns the consent blob from the page and the cookie the page sets. */
+async function consentStep(app, params) {
+  const res = await app(req(`/authorize?${new URLSearchParams({ response_type: 'code', code_challenge_method: 'S256', state: 'claude-state', ...params })}`));
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  return { res, html, consent: html.match(/name="consent" value="([^"]+)"/)[1], cookie: res.headers.get('set-cookie').split(';')[0] };
+}
+
 /** Runs the whole OAuth dance like Claude does. Returns the token response (or the final redirect on refusal). */
 async function login(app, { redirectUri = CALLBACK } = {}) {
   const reg = await app(req('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [redirectUri], client_name: 'Claude' }) }));
@@ -39,7 +49,8 @@ async function login(app, { redirectUri = CALLBACK } = {}) {
 
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
-  const auth = await app(req(`/authorize?${new URLSearchParams({ response_type: 'code', client_id, redirect_uri: redirectUri, code_challenge: challenge, code_challenge_method: 'S256', state: 'claude-state' })}`));
+  const { consent, cookie } = await consentStep(app, { client_id, redirect_uri: redirectUri, code_challenge: challenge });
+  const auth = await app(req('/authorize', { ...form({ consent }), headers: { 'Content-Type': 'application/x-www-form-urlencoded', Cookie: cookie } }));
   assert.equal(auth.status, 302);
   const gh = new URL(auth.headers.get('location'));
   assert.equal(gh.origin + gh.pathname, 'https://github.com/login/oauth/authorize');
@@ -187,4 +198,53 @@ test('configuration errors are explicit', () => {
   assert.throws(() => createApp({ handle: () => {}, env: { ...env, AUTH_SECRET: 'short' } }), /AUTH_SECRET/);
   assert.throws(() => createApp({ handle: () => {}, env: { ...env, ALLOWED_GITHUB_ID: '' } }), /ALLOWED_GITHUB_ID/);
   assert.throws(() => createApp({ handle: () => {}, env: { ...env, ALLOWED_GITHUB_ID: 'abiaad' } }), /numeric/);
+});
+
+test('authorization needs a confirmation from the same browser', async () => {
+  const { app } = makeApp();
+  const reg = await app(req('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CALLBACK], client_name: '<script>x</script>' }) }));
+  const { client_id } = await reg.json();
+  const { res, html, consent, cookie } = await consentStep(app, { client_id, redirect_uri: CALLBACK, code_challenge: CHALLENGE });
+  assert.match(res.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.match(res.headers.get('set-cookie'), /^__Host-xcc_consent=[\w-]+; Path=\/; Secure; HttpOnly; SameSite=Strict/);
+  assert.ok(!html.includes('<script>'), 'client name is escaped');
+  assert.match(html, /https:\/\/claude\.ai/);
+
+  const post = (headers, body = { consent }) => app(req('/authorize', { ...form(body), headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...headers } }));
+  // A cross-site form post carries no SameSite=Strict cookie.
+  assert.equal((await post({})).status, 400);
+  // A cookie from another sign-in (e.g. the attacker's own) does not match.
+  const other = await consentStep(app, { client_id, redirect_uri: CALLBACK, code_challenge: CHALLENGE });
+  assert.equal((await post({ Cookie: other.cookie })).status, 400);
+  assert.equal((await post({ Cookie: cookie }, { consent: 'forged' })).status, 400);
+  const ok = await post({ Cookie: cookie });
+  assert.equal(ok.status, 302);
+  assert.match(ok.headers.get('location'), /^https:\/\/github\.com\/login\/oauth\/authorize\?/);
+  assert.match(ok.headers.get('set-cookie'), /Max-Age=0/);
+});
+
+test('authorize rejects a malformed PKCE challenge', async () => {
+  const { app } = makeApp();
+  const { client_id } = await (await app(req('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [CALLBACK] }) }))).json();
+  const res = await app(req(`/authorize?${new URLSearchParams({ response_type: 'code', client_id, redirect_uri: CALLBACK, code_challenge: 'short', code_challenge_method: 'S256' })}`));
+  assert.equal(res.status, 302);
+  assert.equal(new URL(res.headers.get('location')).searchParams.get('error'), 'invalid_request');
+});
+
+test('registration rejects junk bodies and oversized lists', async () => {
+  const { app } = makeApp();
+  assert.equal((await app(req('/register', { method: 'POST', body: 'null' }))).status, 400);
+  const many = Array.from({ length: 6 }, (_, i) => `http://localhost:${5000 + i}/cb`);
+  assert.equal((await app(req('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: many }) }))).status, 400);
+  const long = `http://localhost/${'a'.repeat(600)}`;
+  assert.equal((await app(req('/register', { method: 'POST', body: JSON.stringify({ redirect_uris: [long] }) }))).status, 400);
+});
+
+test('a refresh token is bound to its client', async () => {
+  const { app } = makeApp();
+  const { body, client_id } = await login(app);
+  const other = await app(req('/token', form({ grant_type: 'refresh_token', refresh_token: body.refresh_token, client_id: 'someone-else' })));
+  assert.equal(other.status, 400);
+  const same = await app(req('/token', form({ grant_type: 'refresh_token', refresh_token: body.refresh_token, client_id })));
+  assert.equal(same.status, 200);
 });

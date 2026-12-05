@@ -16,7 +16,13 @@ const ALLOWED_REDIRECT = [
   /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/[^\s]*$/,
 ];
 
+const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43}$/; // base64url of a SHA-256 digest
+const CONSENT_COOKIE = '__Host-xcc_consent';
+
 const b64u = (b) => Buffer.from(b).toString('base64url');
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const cookie = (request, name) =>
+  (request.headers.get('cookie') ?? '').split(';').map((c) => c.trim()).find((c) => c.startsWith(`${name}=`))?.slice(name.length + 1);
 
 export function sealer(secret) {
   if (!secret || secret.length < 32) throw new Error('AUTH_SECRET must be at least 32 characters (or set GITHUB_CLIENT_SECRET and ASC_PRIVATE_KEY to derive it).');
@@ -48,7 +54,31 @@ const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers } });
 const oauthError = (error, description, status = 400) => json({ error, error_description: description }, status);
 const redirect = (url) => new Response(null, { status: 302, headers: { Location: String(url), 'Cache-Control': 'no-store' } });
-const page = (text, status) => new Response(text, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+const page = (text, status) => new Response(text, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });
+
+/** The confirmation page shown before GitHub. It cannot be framed and posts back to this server. */
+function consentPage({ consent, nonce, clientName, redirectUri }) {
+  const who = clientName ? `“${esc(clientName)}”` : 'An application';
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Allow access to Xcode Cloud?</title><style>body{font:16px system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem}button{font:inherit;padding:.6rem 1.2rem}</style></head>
+<body><h1>Allow access to Xcode Cloud?</h1>
+<p>${who} wants to read your Xcode Cloud builds and logs, and start builds if enabled. Access is sent to <b>${esc(redirectUri.origin)}</b>.</p>
+<p>Only continue if you just added this connector yourself. If you followed a link from someone else, close this page.</p>
+<form method="post" action="/authorize"><input type="hidden" name="consent" value="${esc(consent)}"><button type="submit">Continue with GitHub</button></form>
+</body></html>`;
+  return new Response(html, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      // No form-action: browsers apply it to the whole redirect chain (GitHub, then the client's callback).
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Set-Cookie': `${CONSENT_COOKIE}=${nonce}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${LOGIN_TTL}`,
+    },
+  });
+}
 
 /**
  * @param {object} o
@@ -98,12 +128,13 @@ export function createApp({ handle, env, fetch: fetchImpl = globalThis.fetch, no
 
     // ----- dynamic client registration (RFC 7591): the client_id is the sealed registration -----
     if (path === '/register' && method === 'POST') {
-      const body = await request.json().catch(() => ({}));
+      const body = (await request.json().catch(() => null)) ?? {};
       const uris = Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [];
-      if (!uris.length || !uris.every((u) => ALLOWED_REDIRECT.some((re) => re.test(u)))) {
+      if (!uris.length || uris.length > 5 || !uris.every((u) => u.length <= 500 && ALLOWED_REDIRECT.some((re) => re.test(u)))) {
         return oauthError('invalid_redirect_uri', 'Only Claude callback and loopback redirect URIs are accepted.');
       }
-      const client_id = box.seal('client', { r: uris });
+      const name = typeof body.client_name === 'string' ? body.client_name.slice(0, 100) : undefined;
+      const client_id = box.seal('client', { r: uris, n: name });
       return json({
         client_id,
         client_id_issued_at: now(),
@@ -111,11 +142,14 @@ export function createApp({ handle, env, fetch: fetchImpl = globalThis.fetch, no
         token_endpoint_auth_method: 'none',
         grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
-        client_name: body.client_name,
+        client_name: name,
       }, 201);
     }
 
-    // ----- authorization: check the client, then send the user to GitHub -----
+    // ----- authorization: check the client, ask the user to confirm, then send them to GitHub -----
+    // GitHub skips its own prompt once the OAuth app is authorized, so without this page a link crafted by someone else
+    // (e.g. an authorize URL from their own Claude account) would complete silently in the owner's browser.
+    // The confirmation is a POST that must carry a SameSite=Strict cookie set by the page itself: a cross-site form cannot.
     if (path === '/authorize' && method === 'GET') {
       const q = url.searchParams;
       const client = box.open('client', q.get('client_id'));
@@ -124,16 +158,25 @@ export function createApp({ handle, env, fetch: fetchImpl = globalThis.fetch, no
       const back = new URL(redirectUri);
       const fail = (error) => { back.searchParams.set('error', error); if (q.get('state')) back.searchParams.set('state', q.get('state')); return redirect(back); };
       if (q.get('response_type') !== 'code') return fail('unsupported_response_type');
-      if (q.get('code_challenge_method') !== 'S256' || !q.get('code_challenge')) return fail('invalid_request');
-      const state = box.seal('login', {
-        cid: q.get('client_id'), ru: redirectUri, st: q.get('state') ?? '', cc: q.get('code_challenge'), exp: now() + LOGIN_TTL,
+      if (q.get('code_challenge_method') !== 'S256' || !PKCE_CHALLENGE.test(q.get('code_challenge') ?? '')) return fail('invalid_request');
+      const nonce = b64u(randomBytes(16));
+      const consent = box.seal('consent', {
+        cid: q.get('client_id'), ru: redirectUri, st: q.get('state') ?? '', cc: q.get('code_challenge'), n: nonce, exp: now() + LOGIN_TTL,
       });
+      return consentPage({ consent, nonce, clientName: client.n, redirectUri: back });
+    }
+    if (path === '/authorize' && method === 'POST') {
+      const c = box.open('consent', new URLSearchParams(await request.text()).get('consent'), now());
+      if (!c || !c.n || cookie(request, CONSENT_COOKIE) !== c.n) return page('This sign-in was not started in this browser, start again from Claude.', 400);
+      const state = box.seal('login', { cid: c.cid, ru: c.ru, st: c.st, cc: c.cc, exp: now() + LOGIN_TTL });
       const gh = new URL('https://github.com/login/oauth/authorize');
       gh.searchParams.set('client_id', env.GITHUB_CLIENT_ID);
       gh.searchParams.set('redirect_uri', `${base}/github/callback`);
       gh.searchParams.set('state', state);
       gh.searchParams.set('allow_signup', 'false');
-      return redirect(gh);
+      const res = redirect(gh);
+      res.headers.append('Set-Cookie', `${CONSENT_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0`);
+      return res;
     }
 
     // ----- GitHub callback: identify the user, keep only the allowed account, hand a code to the client -----
@@ -189,6 +232,7 @@ export function createApp({ handle, env, fetch: fetchImpl = globalThis.fetch, no
       if (grant === 'refresh_token') {
         const r = box.open('refresh', form.get('refresh_token'), now());
         if (!r || r.sub !== allowed) return oauthError('invalid_grant', 'Refresh token is invalid or expired.');
+        if (form.get('client_id') && form.get('client_id') !== r.cid) return oauthError('invalid_grant', 'client_id mismatch.');
         return issue(r.sub, r.cid);
       }
       return oauthError('unsupported_grant_type', 'Use authorization_code or refresh_token.');

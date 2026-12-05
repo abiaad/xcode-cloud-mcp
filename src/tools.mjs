@@ -16,6 +16,8 @@ const RUN_INCLUDE = {
 };
 const DEFAULT_LOG_PATTERN = String.raw`(\berror\b|\bfatal\b|failed|\*\* .*FAILED \*\*|Testing failed|exited with)`;
 const TEXT_LOG = /\.(log|txt|json)$/i;
+const MAX_LOG_BYTES = 300e6; // uncompressed log text read per read_build_logs call
+const MAX_LISTED_FILES = 200;
 const FAILED_TEST = new Set(['FAILURE', 'MIXED']);
 const ISSUE_COUNT_KEY = { ERROR: 'errors', TEST_FAILURE: 'testFailures', WARNING: 'warnings', ANALYZER_WARNING: 'analyzerWarnings' };
 
@@ -103,14 +105,35 @@ async function getRun(client, buildId) {
   return summarizeRun(res.data, res.included);
 }
 
-/** Downloads an artifact from its pre-signed URL (no credentials sent) into memory, with a size cap. */
-async function fetchArtifact(attrs, { fetchFile, maxDownloadMB }) {
+/**
+ * Starts the download of an artifact from its pre-signed URL (no credentials sent). The size Apple announces is checked
+ * first; the bytes actually received are capped by `capped`, since the download host could send more.
+ */
+async function openArtifact(attrs, { fetchFile, maxDownloadMB }) {
   const url = new URL(attrs.downloadUrl ?? 'about:blank');
   if (url.protocol !== 'https:') throw new Error('Artifact has no https download URL.');
-  if (attrs.fileSize > maxDownloadMB * 1e6) throw new Error(`Artifact is ${Math.round(attrs.fileSize / 1e6)} MB, above the ${maxDownloadMB} MB limit.`);
+  if (attrs.fileSize > maxDownloadMB * 1e6) throw new Error(`Artifact is ${Math.round(attrs.fileSize / 1e6)} MB, above the ${maxDownloadMB} MB limit (XCC_MAX_DOWNLOAD_MB).`);
   const res = await fetchFile(url, { redirect: 'follow' });
-  if (!res.ok) throw new Error(`Download failed: HTTP ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
+  if (!res.ok || !res.body) throw new Error(`Download failed: HTTP ${res.status}`);
+  if (res.url && !res.url.startsWith('https:')) throw new Error('Download was redirected away from https.');
+  if (Number(res.headers.get('content-length')) > maxDownloadMB * 1e6) throw new Error(`Artifact is above the ${maxDownloadMB} MB limit (XCC_MAX_DOWNLOAD_MB).`);
+  return res.body;
+}
+
+/** Passes chunks through, and fails once more than maxDownloadMB went by. */
+const capped = (maxDownloadMB) => async function* (source) {
+  let total = 0;
+  for await (const chunk of source) {
+    total += chunk.length;
+    if (total > maxDownloadMB * 1e6) throw new Error(`Download exceeded the ${maxDownloadMB} MB limit (XCC_MAX_DOWNLOAD_MB).`);
+    yield chunk;
+  }
+};
+
+async function fetchArtifact(attrs, opts) {
+  const chunks = [];
+  for await (const chunk of capped(opts.maxDownloadMB)(await openArtifact(attrs, opts))) chunks.push(chunk);
+  return Buffer.concat(chunks);
 }
 
 // ---------- tools ----------
@@ -255,7 +278,7 @@ export const tools = [
       properties: {
         build_id: buildArg,
         action: id('Only actions whose name contains this text, e.g. "Test".'),
-        pattern: id('Case-insensitive regex for the lines to return. Default: error lines.'),
+        pattern: { ...id('Case-insensitive regex for the lines to return. Default: error lines.'), maxLength: 200 },
         file: id('Return the end of the first log file whose path contains this text instead of matching lines.'),
         max_lines: { type: 'integer', minimum: 10, maximum: 1000, default: 200 },
       },
@@ -265,6 +288,14 @@ export const tools = [
       const re = new RegExp(pattern || DEFAULT_LOG_PATTERN, 'i');
       const actions = (await getActions(client, build_id)).filter((a) => !action || a.attributes?.name?.toLowerCase().includes(action.toLowerCase()));
       const out = { files: [], lines: [] };
+      let fileCount = 0;
+      // Log bundles come from a download host: bound what is inflated in total, not only per file (zip bombs).
+      let budget = MAX_LOG_BYTES;
+      const read = (entry) => {
+        if (entry.size > budget) throw new Error(`Log bundles are larger than ${MAX_LOG_BYTES / 1e6} MB uncompressed: use "action" or "file" to narrow down.`);
+        budget -= entry.size;
+        return entry.read().toString('utf8');
+      };
       for (const act of actions) {
         const { data } = await client.getAll(`/v1/ciBuildActions/${act.id}/artifacts`, { 'fields[ciArtifacts]': ['fileType', 'fileName', 'fileSize', 'downloadUrl'] });
         for (const art of data.filter((a) => a.attributes?.fileType === 'LOG_BUNDLE')) {
@@ -272,18 +303,20 @@ export const tools = [
           for (const entry of readZip(buf)) {
             if (entry.isDirectory || !TEXT_LOG.test(entry.name) || entry.size > 50e6) continue;
             const where = `${act.attributes?.name}/${entry.name}`;
-            out.files.push({ file: where, sizeKB: Math.round(entry.size / 1024) });
+            if (++fileCount <= MAX_LISTED_FILES) out.files.push({ file: where, sizeKB: Math.round(entry.size / 1024) });
             if (file && !out.tail && where.toLowerCase().includes(file.toLowerCase())) {
-              out.tail = { file: where, lines: entry.read().toString('utf8').split('\n').slice(-max_lines) };
+              out.tail = { file: where, lines: read(entry).split('\n').slice(-max_lines).map((l) => l.slice(0, 2000)) };
             } else if (!file && out.lines.length < max_lines) {
-              entry.read().toString('utf8').split('\n').forEach((line, i) => {
-                if (out.lines.length < max_lines && re.test(line)) out.lines.push(`${where}:${i + 1}: ${line.trim().slice(0, 500)}`);
+              read(entry).split('\n').forEach((line, i) => {
+                // Only the start of a line is matched, to bound the cost of a pathological pattern.
+                if (out.lines.length < max_lines && re.test(line.slice(0, 2000))) out.lines.push(`${where}:${i + 1}: ${line.trim().slice(0, 500)}`);
               });
             }
           }
         }
       }
-      if (!out.files.length) return { note: 'No log bundle found for this build (it may still be running, or have been cleaned up).' };
+      if (!fileCount) return { note: 'No log bundle found for this build (it may still be running, or have been cleaned up).' };
+      if (fileCount > MAX_LISTED_FILES) out.moreFiles = fileCount - MAX_LISTED_FILES;
       if (file) delete out.lines;
       return out;
     },
@@ -300,18 +333,13 @@ export const tools = [
     async handler({ artifact_id, directory }, { client, downloadDir, fetchFile, maxDownloadMB }) {
       const res = await client.get(`/v1/ciArtifacts/${artifact_id}`);
       const a = res.data?.attributes ?? {};
-      const url = new URL(a.downloadUrl ?? 'about:blank');
-      if (url.protocol !== 'https:') throw new Error('Artifact has no https download URL.');
-      if (a.fileSize && a.fileSize > maxDownloadMB * 1e6) {
-        throw new Error(`Artifact is ${Math.round(a.fileSize / 1e6)} MB, above the ${maxDownloadMB} MB limit (XCC_MAX_DOWNLOAD_MB).`);
-      }
+      // Pre-signed URL from Apple: no credentials are sent with this request.
+      const body = await openArtifact(a, { fetchFile, maxDownloadMB });
       const dir = directory || join(downloadDir, artifact_id);
       await mkdir(dir, { recursive: true });
-      const file = join(dir, basename(a.fileName || `${artifact_id}.zip`));
-      // Pre-signed URL from Apple: no credentials are sent with this request.
-      const dl = await fetchFile(url, { redirect: 'follow' });
-      if (!dl.ok || !dl.body) throw new Error(`Download failed: HTTP ${dl.status}`);
-      await pipeline(Readable.fromWeb(dl.body), createWriteStream(file));
+      const name = basename(String(a.fileName ?? ''));
+      const file = join(dir, name && name !== '.' && name !== '..' ? name : `${artifact_id}.zip`);
+      await pipeline(Readable.fromWeb(body), capped(maxDownloadMB), createWriteStream(file));
       return { path: file, type: a.fileType, sizeMB: Math.round((await stat(file)).size / 1e5) / 10 };
     },
   },

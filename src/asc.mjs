@@ -80,7 +80,13 @@ export class AscClient {
         continue;
       }
       const text = await res.text();
-      const json = text ? JSON.parse(text) : {};
+      let json;
+      try {
+        json = text ? JSON.parse(text) : {};
+      } catch {
+        // e.g. an HTML error page from a proxy: report the status, not the body.
+        throw new Error(`App Store Connect API ${res.status}: the response is not JSON.`);
+      }
       if (!res.ok) throw new Error(describeError(res.status, json));
       return json;
     }
@@ -99,7 +105,8 @@ export class AscClient {
       data.push(...(page.data ?? []));
       included.push(...(page.included ?? []));
       const next = page.links?.next;
-      if (!next || data.length >= max) break;
+      // An empty page with a next link would loop forever.
+      if (!next || !page.data?.length || data.length >= max) break;
       page = await this.get(next); // buildUrl rejects any origin other than the API's.
     }
     return { data: data.slice(0, max), included };

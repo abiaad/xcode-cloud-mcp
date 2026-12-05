@@ -9,7 +9,8 @@ It is built to be audited in ten minutes:
 - **Zero dependencies.** Plain JavaScript run by Node (≥ 20). No `npm install`, no lockfile, no supply chain. The MCP protocol (JSON-RPC over stdio) is implemented by hand in `src/mcp.mjs`.
 - **One host.** API calls only go to `https://api.appstoreconnect.apple.com`; any other origin, including in pagination links, is refused (`src/asc.mjs`). Redirects are refused. The hosted mode also talks to GitHub, only to check who signs in.
 - **The key is never exposed.** The `.p8` key only signs short-lived tokens (15 min); it is never logged or returned. In local mode it never leaves your Mac; in hosted mode it is a Vercel secret.
-- **Artifact downloads** use the pre-signed URL Apple returns, without any credential attached, and file names are reduced to their base name.
+- **Artifact downloads** use the pre-signed URL Apple returns, without any credential attached, over https only, capped on the bytes actually received, and file names are reduced to their base name.
+- **Tool arguments are checked** against each tool's schema (types, ranges, string lengths) before anything runs; ids must be plain `[A-Za-z0-9_-]`.
 - **Write tools are opt-in.** `start_build` and `rerun_build` only exist when `XCC_ALLOW_WRITE=1`.
 
 Two ways to run the same code:
@@ -63,7 +64,7 @@ Files: `src/asc.mjs` (Apple auth + HTTP), `src/tools.mjs` (tools), `src/mcp.mjs`
 | `ASC_PRIVATE_KEY` | yes* | PEM content instead of a path |
 | `XCC_ALLOW_WRITE` | no | `1` exposes `start_build` and `rerun_build` |
 | `XCC_DOWNLOAD_DIR` | no | Where artifacts go (default: a temp folder) |
-| `XCC_MAX_DOWNLOAD_MB` | no | Download size cap, default 500 |
+| `XCC_MAX_DOWNLOAD_MB` | no | Download size cap, default 500 (200 hosted) |
 
 ## Hosted connector (Claude apps)
 
@@ -80,12 +81,24 @@ The server runs as one Vercel function. It is its own OAuth server and delegates
    | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | from step 2 (secret marked *Sensitive*) |
    | `ALLOWED_GITHUB_ID` | your numeric GitHub user id: `gh api users/<your login> --jq .id` |
    | `AUTH_SECRET` | optional: `openssl rand -base64 48`, marked *Sensitive* (derived from the two secrets above if absent) |
-   | `PUBLIC_URL` | the Vercel URL (no trailing slash) |
+   | `PUBLIC_URL` | the Vercel URL (no trailing slash). Set it: otherwise the OAuth URLs are built from the request's host |
    | `XCC_ALLOW_WRITE` | `1` to allow starting builds |
 
 4. **Add the connector** in Claude: Settings → Connectors → Add custom connector → URL `<Vercel URL>/mcp`. Claude registers itself, the server asks you to confirm (*Continue with GitHub*), GitHub signs you in, and the tools appear.
 
 Hosted limits: `download_artifact` is not offered (use `read_build_logs`), and `wait_for_build` waits at most 4 minutes per call (Vercel stops the function at 300 s).
+
+### Security notes (hosted)
+
+- **Who gets in.** Only the GitHub account with id `ALLOWED_GITHUB_ID`; the id is checked at sign-in and again on every token use, so changing it revokes all tokens. The GitHub token obtained at sign-in has no scope, is used once to read `GET /user`, and is not stored.
+- **Confirmation page.** GitHub does not prompt again once its OAuth app is authorized, so the server shows its own *Continue with GitHub* page. It only proceeds with a cookie set by that page in the same browser, which a link or a form from another site cannot provide. Only continue when you just added the connector yourself.
+- **Clients.** Anyone can register a client (nothing is stored), but only with Claude's callback or a loopback redirect URI, and a client can only use the redirect URIs it registered.
+- **Trade-offs of the stateless design** (documented, not fixed):
+  - an authorization code can be redeemed more than once during its 5 minutes, but only together with the PKCE verifier that only the client holds;
+  - refresh tokens (30 days) are not rotated and cannot be revoked one by one. To log everything out, change `AUTH_SECRET` (or the GitHub client secret when `AUTH_SECRET` is not set), or `ALLOWED_GITHUB_ID`.
+- **Write access.** With `XCC_ALLOW_WRITE=1`, a token can start builds (which uses Xcode Cloud compute hours). Leave it out for a read-only connector.
+- **Limits against oversized or hostile data.** Pagination stops on empty pages; downloads are capped on the bytes received and refused if redirected away from https; `read_build_logs` inflates at most 300 MB of log text per call and lists at most 200 files.
+- **`read_build_logs` patterns** are JavaScript regular expressions (max 200 characters, matched against the first 2000 characters of each line). A pathological pattern can still keep the function busy until Vercel stops it (300 s); only the signed-in owner can call tools.
 
 ## Tools
 

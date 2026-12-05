@@ -59,7 +59,10 @@ export function readZip(buf) {
         if (buf.readUInt32LE(offset) !== SIG_LOCAL) throw new Error(`Corrupt local header for ${name}.`);
         const start = offset + 30 + buf.readUInt16LE(offset + 26) + buf.readUInt16LE(offset + 28);
         const raw = buf.subarray(start, start + compressedSize);
-        if (method === 0) return raw;
+        if (method === 0) {
+          if (compressedSize !== size) throw new Error(`Corrupt stored entry ${name}.`);
+          return raw;
+        }
         if (method === 8) return inflateRawSync(raw, { maxOutputLength: Math.max(size, 1) });
         throw new Error(`Unsupported compression method ${method} for ${name}.`);
       },

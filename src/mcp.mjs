@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 export const SERVER_INFO = { name: 'xcode-cloud-mcp', version: '0.1.0' };
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const MAX_STRING = 1000;
 
 const INSTRUCTIONS = `Xcode Cloud (App Store Connect API).
 Typical loop when a build fails: list_builds → get_build → get_build_issues (and get_test_results for test failures) → fix the code → push or start_build / rerun_build → wait_for_build.
@@ -20,14 +21,10 @@ export function createHandler({ tools, ctx }) {
       const hidden = tools.find((t) => t.name === name);
       throw Object.assign(new Error(hidden ? `${name} is disabled: set XCC_ALLOW_WRITE=1 to allow starting builds.` : `Unknown tool: ${name}`), { code: -32602 });
     }
-    for (const key of tool.inputSchema.required ?? []) {
-      if (args[key] === undefined || args[key] === '') return toolError(`Missing argument: ${key}`);
-    }
-    for (const [key, value] of Object.entries(args)) {
-      if (key.endsWith('_id') && !SAFE_ID.test(String(value))) return toolError(`Invalid ${key}: ${value}`);
-    }
+    const checked = checkArgs(tool.inputSchema, args);
+    if (typeof checked === 'string') return toolError(checked);
     try {
-      const result = await tool.handler(args, ctx);
+      const result = await tool.handler(checked, ctx);
       return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
     } catch (err) {
       return toolError(err.message);
@@ -71,6 +68,35 @@ export function createHandler({ tools, ctx }) {
       return isNotification ? undefined : rpcError(msg.id, err.code ?? -32603, err.message);
     }
   };
+}
+
+/**
+ * Checks tool arguments against the tool's inputSchema (type, minimum, maximum, maxLength, required) and ids against
+ * SAFE_ID, so handlers only see the declared, well-typed arguments. Returns the cleaned arguments or an error message.
+ * Unknown arguments and nulls are dropped.
+ */
+export function checkArgs(schema, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return 'Arguments must be an object.';
+  const out = {};
+  for (const [key, spec] of Object.entries(schema.properties ?? {})) {
+    const value = args[key];
+    if (value === undefined || value === null) continue;
+    const ok = spec.type === 'string' ? typeof value === 'string' && value.length <= (spec.maxLength ?? MAX_STRING)
+      : spec.type === 'integer' ? Number.isInteger(value)
+      : spec.type === 'number' ? Number.isFinite(value)
+      : spec.type === 'boolean' ? typeof value === 'boolean'
+      : false;
+    if (!ok) return `Invalid ${key}: expected ${spec.type}${spec.type === 'string' ? ` of at most ${spec.maxLength ?? MAX_STRING} characters` : ''}.`;
+    if ((spec.minimum !== undefined && value < spec.minimum) || (spec.maximum !== undefined && value > spec.maximum)) {
+      return `Invalid ${key}: must be between ${spec.minimum ?? '-∞'} and ${spec.maximum ?? '∞'}.`;
+    }
+    if (key.endsWith('_id') && !SAFE_ID.test(value)) return `Invalid ${key}.`;
+    out[key] = value;
+  }
+  for (const key of schema.required ?? []) {
+    if (out[key] === undefined || out[key] === '') return `Missing argument: ${key}`;
+  }
+  return out;
 }
 
 const toolError = (text) => ({ content: [{ type: 'text', text }], isError: true });

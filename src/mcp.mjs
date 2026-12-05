@@ -9,7 +9,9 @@ const MAX_STRING = 1000;
 
 const INSTRUCTIONS = `Xcode Cloud (App Store Connect API).
 Typical loop when a build fails: list_builds → get_build → get_build_issues (and get_test_results for test failures) → fix the code → push or start_build / rerun_build → wait_for_build.
-For logs: read_build_logs (error lines by default, or the end of one file).`;
+For logs: read_build_logs (error lines by default, or the end of one file).
+TestFlight: list_testflight_builds, list_beta_feedback → get_crash_log for a tester crash. App Store: list_reviews, get_release_status.
+reply_to_review publishes publicly: always show the exact reply to the user and wait for their approval before calling it.`;
 
 export function createHandler({ tools, ctx }) {
   const visible = tools.filter((t) => (!t.write || ctx.allowWrite) && !(t.local && ctx.remote));
@@ -90,6 +92,7 @@ export function checkArgs(schema, args) {
     if ((spec.minimum !== undefined && value < spec.minimum) || (spec.maximum !== undefined && value > spec.maximum)) {
       return `Invalid ${key}: must be between ${spec.minimum ?? '-∞'} and ${spec.maximum ?? '∞'}.`;
     }
+    if (spec.enum && !spec.enum.includes(value)) return `Invalid ${key}: must be one of ${spec.enum.join(', ')}.`;
     if (key.endsWith('_id') && !SAFE_ID.test(value)) return `Invalid ${key}.`;
     out[key] = value;
   }

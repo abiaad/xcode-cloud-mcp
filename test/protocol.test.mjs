@@ -43,6 +43,7 @@ test('MCP handshake, tool listing and a readable config error', async () => {
     assert.deepEqual(names, [
       'list_products', 'list_workflows', 'list_builds', 'get_build', 'get_build_issues', 'get_test_results',
       'list_artifacts', 'read_build_logs', 'download_artifact', 'wait_for_build', 'start_build', 'rerun_build',
+      'list_apps', 'list_testflight_builds', 'list_beta_feedback', 'get_crash_log', 'list_reviews', 'reply_to_review', 'get_release_status',
     ]);
     for (const t of list.result.tools) assert.equal(t.inputSchema.type, 'object');
 

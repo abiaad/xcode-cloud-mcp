@@ -1,6 +1,6 @@
 # xcode-cloud-mcp
 
-A small MCP server that lets Claude read and drive **Xcode Cloud** through the official App Store Connect API: list builds, read errors and failed tests, download logs, start or rerun a build, and wait for the result.
+A small MCP server that lets Claude read and drive **Xcode Cloud**, and follow **TestFlight** and the **App Store**, through the official App Store Connect API: list builds, read errors and failed tests, download logs, start or rerun a build, and wait for the result.
 
 ## Why this one
 
@@ -23,7 +23,7 @@ Files: `src/asc.mjs` (Apple auth + HTTP), `src/tools.mjs` (tools), `src/mcp.mjs`
 ## Local setup
 
 1. **Create an API key** in App Store Connect → Users and Access → Integrations → App Store Connect API → Team Keys.
-   - Give it the **Developer** role (least privilege). If starting builds answers 403, use **App Manager**.
+   - Give it the **Developer** role (least privilege). If starting builds answers 403, use **App Manager**. Reading and answering customer reviews, and possibly TestFlight feedback, may need **App Manager** or **Customer Support**: a 403 on those tools means the role is too narrow.
    - Name it after this tool, so you can revoke it alone.
    - Download the `.p8` (only possible once) and note the **Key ID** and the **Issuer ID**.
 
@@ -116,8 +116,15 @@ Hosted limits: `download_artifact` is not offered (use `read_build_logs`), and `
 | `wait_for_build` | Polls until the build completes (max 30 min per call) |
 | `start_build` | Starts a workflow on a branch, tag, open PR, or the default branch |
 | `rerun_build` | Starts a new build from an existing one |
+| `list_apps` | Apps of the account |
+| `list_testflight_builds` | Latest TestFlight builds: version, build number, processing and beta review states, expiry |
+| `list_beta_feedback` | Tester feedback: crashes and screenshot feedback, with comment, build, tester, device, screenshot links |
+| `get_crash_log` | The crash log of a tester crash |
+| `list_reviews` | App Store reviews (filter by rating, unanswered only) with the published reply |
+| `reply_to_review` | Write tool: publishes a reply to a review (public). Claude must get the exact text approved first |
+| `get_release_status` | App Store versions and review submissions with their state (the rejection message itself is not in the API) |
 
-Workflows and products can be given by name. The typical loop: `list_builds` → `get_build_issues` / `get_test_results` → fix → push or `rerun_build` → `wait_for_build`.
+Workflows and products can be given by name; apps by name, bundle id or id. The typical loop: `list_builds` → `get_build_issues` / `get_test_results` → fix → push or `rerun_build` → `wait_for_build`.
 
 ## Limits
 

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { appStoreTools } from './appstore.mjs';
 import { readZip } from './zip.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -425,6 +426,7 @@ export const tools = [
       return { result: 'Build started', ...summarizeRun(res.data, res.included) };
     },
   },
+  ...appStoreTools,
 ];
 
 export const defaultDownloadDir = () => join(tmpdir(), 'xcode-cloud-mcp');

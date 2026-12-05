@@ -11,16 +11,16 @@ const env = {
   AUTH_SECRET: 'x'.repeat(48),
   GITHUB_CLIENT_ID: 'gh-client',
   GITHUB_CLIENT_SECRET: 'gh-secret',
-  ALLOWED_GITHUB_LOGIN: 'abiaad',
+  ALLOWED_GITHUB_ID: '4242',
   PUBLIC_URL: BASE,
 };
 
-function makeApp({ githubLogin = 'abiaad', clock = { t: 1_000_000 } } = {}) {
+function makeApp({ githubUser = { login: 'abiaad', id: 4242 }, clock = { t: 1_000_000 } } = {}) {
   const ghCalls = [];
   const fetch = async (url, init) => {
     ghCalls.push({ url: String(url), init });
     if (String(url) === 'https://github.com/login/oauth/access_token') return Response.json({ access_token: 'gho_test' });
-    if (String(url) === 'https://api.github.com/user') return Response.json({ login: githubLogin });
+    if (String(url) === 'https://api.github.com/user') return Response.json(githubUser);
     throw new Error(`unexpected ${url}`);
   };
   const handle = createHandler({ tools, ctx: { client: {}, remote: true } });
@@ -96,9 +96,22 @@ test('full OAuth flow for the allowed GitHub account, then MCP calls work', asyn
 });
 
 test('another GitHub account is refused', async () => {
-  const { app } = makeApp({ githubLogin: 'someone-else' });
+  const { app } = makeApp({ githubUser: { login: 'someone-else', id: 99 } });
   const { refused } = await login(app);
   assert.equal(refused.searchParams.get('error'), 'access_denied');
+});
+
+test('identity is the numeric GitHub id, not the login', async () => {
+  // Someone who registers the allowed login after a rename has a different id: refused.
+  const squatter = await login(makeApp({ githubUser: { login: 'abiaad', id: 99 } }).app);
+  assert.equal(squatter.refused.searchParams.get('error'), 'access_denied');
+  // The owner keeps access after renaming the account.
+  const renamed = await login(makeApp({ githubUser: { login: 'new-name', id: 4242 } }).app);
+  assert.equal(renamed.status, 200);
+  // A string id or a missing id is never accepted.
+  for (const githubUser of [{ login: 'abiaad', id: '4242' }, { login: 'abiaad' }]) {
+    assert.equal((await login(makeApp({ githubUser }).app)).refused.searchParams.get('error'), 'access_denied');
+  }
 });
 
 test('PKCE, redirect_uri and code expiry are enforced', async () => {
@@ -109,7 +122,7 @@ test('PKCE, redirect_uri and code expiry are enforced', async () => {
 
   // Replay with a wrong verifier must fail. Build a fresh code through the flow and tamper with it.
   const box = sealer(env.AUTH_SECRET);
-  const code = box.seal('code', { sub: 'abiaad', cid: client_id, ru: CALLBACK, cc: 'expected-challenge', exp: clock.t + 300 });
+  const code = box.seal('code', { sub: '4242', cid: client_id, ru: CALLBACK, cc: 'expected-challenge', exp: clock.t + 300 });
   const bad = await app(req('/token', form({ grant_type: 'authorization_code', code, redirect_uri: CALLBACK, code_verifier: 'wrong' })));
   assert.equal(bad.status, 400);
   assert.match((await bad.json()).error_description, /PKCE/);
@@ -136,10 +149,10 @@ test('tokens cannot be used for another purpose, and expire', async () => {
   assert.equal((await mcp(app, fresh.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 200);
 });
 
-test('changing ALLOWED_GITHUB_LOGIN revokes existing tokens', async () => {
+test('changing ALLOWED_GITHUB_ID revokes existing tokens', async () => {
   const { app } = makeApp();
   const { body } = await login(app);
-  const other = createApp({ handle: createHandler({ tools, ctx: { client: {} } }), env: { ...env, ALLOWED_GITHUB_LOGIN: 'new-owner' } });
+  const other = createApp({ handle: createHandler({ tools, ctx: { client: {} } }), env: { ...env, ALLOWED_GITHUB_ID: '5555' } });
   assert.equal((await mcp(other, body.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 401);
   const r = await other(req('/token', form({ grant_type: 'refresh_token', refresh_token: body.refresh_token })));
   assert.equal(r.status, 400);
@@ -160,7 +173,7 @@ test('only Claude and loopback redirect URIs can register', async () => {
 test('AUTH_SECRET can be derived from the GitHub secret and the Apple key', async () => {
   const { AUTH_SECRET, ...rest } = env;
   const derivedEnv = { ...rest, ASC_PRIVATE_KEY: '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----' };
-  const fetch = async (url) => (String(url).includes('access_token') ? Response.json({ access_token: 't' }) : Response.json({ login: 'abiaad' }));
+  const fetch = async (url) => (String(url).includes('access_token') ? Response.json({ access_token: 't' }) : Response.json({ login: 'abiaad', id: 4242 }));
   const app = createApp({ handle: createHandler({ tools, ctx: { client: {} } }), env: derivedEnv, fetch });
   const { status, body } = await login(app);
   assert.equal(status, 200);
@@ -172,5 +185,6 @@ test('AUTH_SECRET can be derived from the GitHub secret and the Apple key', asyn
 
 test('configuration errors are explicit', () => {
   assert.throws(() => createApp({ handle: () => {}, env: { ...env, AUTH_SECRET: 'short' } }), /AUTH_SECRET/);
-  assert.throws(() => createApp({ handle: () => {}, env: { ...env, ALLOWED_GITHUB_LOGIN: '' } }), /ALLOWED_GITHUB_LOGIN/);
+  assert.throws(() => createApp({ handle: () => {}, env: { ...env, ALLOWED_GITHUB_ID: '' } }), /ALLOWED_GITHUB_ID/);
+  assert.throws(() => createApp({ handle: () => {}, env: { ...env, ALLOWED_GITHUB_ID: 'abiaad' } }), /numeric/);
 });

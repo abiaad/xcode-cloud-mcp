@@ -67,7 +67,7 @@ Files: `src/asc.mjs` (Apple auth + HTTP), `src/tools.mjs` (tools), `src/mcp.mjs`
 
 ## Hosted connector (Claude apps)
 
-The server runs as one Vercel function. It is its own OAuth server and delegates sign-in to GitHub: **only the GitHub account in `ALLOWED_GITHUB_LOGIN` gets a token**, everyone else is refused. Nothing is stored: clients, codes and tokens are encrypted (access tokens last 1 h, refresh tokens 30 days). The encryption key is `AUTH_SECRET` if set, otherwise it is derived from `GITHUB_CLIENT_SECRET` and `ASC_PRIVATE_KEY`. Changing that key or `ALLOWED_GITHUB_LOGIN` revokes every token at once.
+The server runs as one Vercel function. It is its own OAuth server and delegates sign-in to GitHub: **only the GitHub account whose numeric user id is `ALLOWED_GITHUB_ID` gets a token**, everyone else is refused. The id is used rather than the login because a login can be renamed and then registered by someone else; the id never changes. Nothing is stored: clients, codes and tokens are encrypted (access tokens last 1 h, refresh tokens 30 days). The encryption key is `AUTH_SECRET` if set, otherwise it is derived from `GITHUB_CLIENT_SECRET` and `ASC_PRIVATE_KEY`. Changing that key or `ALLOWED_GITHUB_ID` revokes every token at once.
 
 1. **Import the repo in Vercel** (no build step, no framework). Note the production URL, e.g. `https://xcode-cloud-mcp-xxx.vercel.app`.
 2. **Create a GitHub OAuth App** (GitHub → Settings → Developer settings → OAuth Apps → New): homepage = the Vercel URL, callback = `<Vercel URL>/github/callback`. Generate a client secret.
@@ -78,7 +78,7 @@ The server runs as one Vercel function. It is its own OAuth server and delegates
    | `ASC_KEY_ID`, `ASC_ISSUER_ID` | from App Store Connect |
    | `ASC_PRIVATE_KEY` | the whole content of the `.p8` file, mark it *Sensitive* |
    | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | from step 2 (secret marked *Sensitive*) |
-   | `ALLOWED_GITHUB_LOGIN` | your GitHub login |
+   | `ALLOWED_GITHUB_ID` | your numeric GitHub user id: `gh api users/<your login> --jq .id` |
    | `AUTH_SECRET` | optional: `openssl rand -base64 48`, marked *Sensitive* (derived from the two secrets above if absent) |
    | `PUBLIC_URL` | the Vercel URL (no trailing slash) |
    | `XCC_ALLOW_WRITE` | `1` to allow starting builds |

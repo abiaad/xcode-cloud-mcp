@@ -1,5 +1,6 @@
 // Hosted mode: MCP over Streamable HTTP (POST /mcp, JSON responses) behind OAuth 2.1.
-// The server is its own authorization server and delegates the login to GitHub: only ALLOWED_GITHUB_LOGIN gets a token.
+// The server is its own authorization server and delegates the login to GitHub: only the GitHub account whose numeric
+// user id is ALLOWED_GITHUB_ID gets a token (ids never change; logins can be renamed and then taken by someone else).
 // Stateless: clients, codes and tokens are AES-256-GCM sealed blobs keyed from AUTH_SECRET, or a key derived from the
 // GitHub client secret and the Apple key when AUTH_SECRET is not set. Rotating any of them revokes everything.
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
@@ -52,7 +53,7 @@ const page = (text, status) => new Response(text, { status, headers: { 'Content-
 /**
  * @param {object} o
  * @param {(msg: object) => Promise<object|undefined>} o.handle  MCP JSON-RPC handler (createHandler)
- * @param {Record<string,string>} o.env  AUTH_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, ALLOWED_GITHUB_LOGIN, PUBLIC_URL
+ * @param {Record<string,string>} o.env  AUTH_SECRET, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, ALLOWED_GITHUB_ID, PUBLIC_URL
  * @param {typeof fetch} [o.fetch]  used for GitHub calls only
  */
 /**
@@ -67,8 +68,9 @@ export function authSecret(env) {
 
 export function createApp({ handle, env, fetch: fetchImpl = globalThis.fetch, now = () => Math.floor(Date.now() / 1000) }) {
   const box = sealer(authSecret(env));
-  const allowed = env.ALLOWED_GITHUB_LOGIN?.trim().toLowerCase();
-  if (!allowed) throw new Error('ALLOWED_GITHUB_LOGIN is required.');
+  // Tokens carry this id as `sub`: changing ALLOWED_GITHUB_ID revokes every token.
+  const allowed = env.ALLOWED_GITHUB_ID?.trim();
+  if (!/^[1-9]\d*$/.test(allowed ?? '')) throw new Error('ALLOWED_GITHUB_ID is required: the numeric GitHub user id (gh api users/<login> --jq .id).');
   if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) throw new Error('GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are required.');
 
   return async function app(request, path = new URL(request.url).pathname) {
@@ -134,7 +136,7 @@ export function createApp({ handle, env, fetch: fetchImpl = globalThis.fetch, no
       return redirect(gh);
     }
 
-    // ----- GitHub callback: identify the user, keep only the allowed login, hand a code to the client -----
+    // ----- GitHub callback: identify the user, keep only the allowed account, hand a code to the client -----
     if (path === '/github/callback' && method === 'GET') {
       const login = box.open('login', url.searchParams.get('state'), now());
       if (!login) return page('Login expired, start again from Claude.', 400);
@@ -152,9 +154,9 @@ export function createApp({ handle, env, fetch: fetchImpl = globalThis.fetch, no
       const userRes = await fetchImpl('https://api.github.com/user', {
         headers: { Authorization: `Bearer ${ghToken}`, Accept: 'application/vnd.github+json', 'User-Agent': 'xcode-cloud-mcp' },
       });
-      const user = await userRes.json().catch(() => ({}));
-      // The GitHub token is only used for this check and then dropped.
-      if (String(user.login ?? '').toLowerCase() !== allowed) {
+      const user = userRes.ok ? await userRes.json().catch(() => ({})) : {};
+      // The GitHub token is only used for this check and then dropped. Compare the immutable id, never the login.
+      if (!Number.isSafeInteger(user?.id) || String(user.id) !== allowed) {
         back.searchParams.set('error', 'access_denied');
         back.searchParams.set('error_description', 'This GitHub account is not allowed.');
         return redirect(back);

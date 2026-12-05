@@ -168,3 +168,14 @@ test('get_release_status sorts versions and submissions newest first', async () 
     submissions: [{ state: 'UNRESOLVED_ISSUES', submitted: '2026-12-02T00:00:00Z', version: '2.4.0' }],
   });
 });
+
+test('names that differ only by case are never picked silently', async () => {
+  const { pickByName } = await import('../src/appstore.mjs');
+  const items = [{ id: 'A', n: 'Waaant' }, { id: 'B', n: 'waaant' }, { id: 'C', n: 'Monitor' }];
+  const keys = (i) => [i.n];
+  assert.equal(pickByName(items, 'Waaant', keys, 'product').id, 'A');
+  assert.equal(pickByName(items, 'waaant', keys, 'product').id, 'B');
+  assert.throws(() => pickByName(items, 'WAAANT', keys, 'product'), /Several products match "WAAANT", pass the id: Waaant = A, waaant = B/);
+  assert.equal(pickByName(items, 'monitor', keys, 'product').id, 'C');
+  assert.equal(pickByName(items, 'nope', keys, 'product'), undefined);
+});

@@ -13,6 +13,18 @@ const appArg = { type: 'string', maxLength: 200, description: 'App id, name or b
 const limitArg = (def, max) => ({ type: 'integer', minimum: 1, maximum: max, default: def });
 const cut = (s, n = MAX_TEXT) => (typeof s === 'string' && s.length > n ? `${s.slice(0, n)}… [cut]` : s);
 
+/**
+ * Finds the one item whose key matches `wanted`: an exact (case-sensitive) match wins, otherwise a single
+ * case-insensitive match. Several candidates is an error listing their ids, never a silent pick.
+ */
+export function pickByName(items, wanted, keysOf, label) {
+  const exact = items.filter((i) => keysOf(i).some((k) => k === wanted));
+  const loose = exact.length ? exact : items.filter((i) => keysOf(i).some((k) => k?.toLowerCase() === wanted.toLowerCase()));
+  if (loose.length === 1) return loose[0];
+  if (loose.length > 1) throw new Error(`Several ${label}s match "${wanted}", pass the id: ${loose.map((i) => `${keysOf(i)[0]} = ${i.id}`).join(', ')}`);
+  return undefined;
+}
+
 /** Accepts an App Store Connect app id, an app name or a bundle id. */
 export async function resolveApp(client, app) {
   if (app && NUMERIC_ID.test(app)) return app;
@@ -21,8 +33,7 @@ export async function resolveApp(client, app) {
     if (data.length === 1) return data[0].id;
     throw new Error(`Several apps exist, pass "app": ${data.map((a) => a.attributes?.name).join(', ')}`);
   }
-  const needle = app.toLowerCase();
-  const hit = data.find((a) => a.attributes?.name?.toLowerCase() === needle || a.attributes?.bundleId?.toLowerCase() === needle);
+  const hit = pickByName(data, app, (a) => [a.attributes?.name, a.attributes?.bundleId], 'app');
   if (!hit) throw new Error(`No app named "${app}". Known: ${data.map((a) => `${a.attributes?.name} (${a.attributes?.bundleId})`).join(', ')}`);
   return hit.id;
 }

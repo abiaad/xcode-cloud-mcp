@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { appStoreTools } from './appstore.mjs';
+import { appStoreTools, pickByName } from './appstore.mjs';
 import { readZip } from './zip.mjs';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -82,7 +82,7 @@ async function resolveProduct(client, product) {
     if (data.length === 1) return data[0].id;
     throw new Error(`Several Xcode Cloud products exist, pass "product": ${data.map((p) => p.attributes.name).join(', ')}`);
   }
-  const hit = data.find((p) => p.attributes?.name?.toLowerCase() === product.toLowerCase());
+  const hit = pickByName(data, product, (p) => [p.attributes?.name], 'product');
   if (!hit) throw new Error(`No Xcode Cloud product named "${product}". Known: ${data.map((p) => p.attributes.name).join(', ')}`);
   return hit.id;
 }
@@ -91,7 +91,7 @@ async function resolveWorkflow(client, workflow, product) {
   if (UUID.test(workflow)) return workflow;
   const productId = await resolveProduct(client, product);
   const { data } = await client.getAll(`/v1/ciProducts/${productId}/workflows`, { 'fields[ciWorkflows]': ['name'] });
-  const hit = data.find((w) => w.attributes?.name?.toLowerCase() === workflow.toLowerCase());
+  const hit = pickByName(data, workflow, (w) => [w.attributes?.name], 'workflow');
   if (!hit) throw new Error(`No workflow named "${workflow}". Known: ${data.map((w) => w.attributes.name).join(', ')}`);
   return hit.id;
 }
